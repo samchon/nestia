@@ -324,9 +324,21 @@ console.log(JSON.stringify({valid: typia.is<Shape>({value: "ok"}), file: __filen
       for (const name of fs.readdirSync(documents)) {
         if (!name.endsWith(".json") || previousDocuments.has(name)) continue;
         const file = path.join(documents, name);
-        const document = JSON.parse(fs.readFileSync(file, "utf8"));
-        if (typeof document.payload !== "string") continue;
-        const entry = JSON.parse(document.payload);
+        // A record is a header line followed by its payload text; earlier ttsc
+        // releases embedded the payload as a string member of one document.
+        const text = fs.readFileSync(file, "utf8");
+        const newline = text.indexOf("\n");
+        const header = JSON.parse(
+          newline === -1 ? text : text.slice(0, newline),
+        );
+        const payload: unknown =
+          typeof header.payload === "string"
+            ? header.payload
+            : newline === -1
+              ? undefined
+              : text.slice(newline + 1);
+        if (typeof payload !== "string" || payload.trim() === "") continue;
+        const entry = JSON.parse(payload);
         const owners: unknown[] = Object.values(
           entry.result?.emittedSources ?? {},
         ).flat();
