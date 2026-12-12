@@ -1,6 +1,6 @@
 {
   "name": "@nestia/editor",
-  "version": "14.4.0",
+  "version": "14.5.0",
   "main": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
