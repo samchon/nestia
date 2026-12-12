@@ -87,7 +87,13 @@ func fileAffectsGlobalOrAugments(file *shimast.SourceFile) bool {
 // named module declaration (`declare module "..."`), which can merge members
 // into another module's types without that module importing this file.
 func fileHasModuleAugmentation(file *shimast.SourceFile) bool {
-	if file == nil || file.Statements == nil {
+	if file == nil {
+		return false
+	}
+	if len(file.ModuleAugmentations) > 0 {
+		return true
+	}
+	if file.Statements == nil {
 		return false
 	}
 	for _, stmt := range file.Statements.Nodes {
