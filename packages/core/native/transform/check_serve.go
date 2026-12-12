@@ -147,6 +147,7 @@ func runCheckServe(args []string) int {
 	}
 	defer state.close()
 	memory := residentmemory.New(nil, residentmemory.IdlePeriod)
+	defer memory.BeforeRequest()
 	protocol, failures := stdout, stderr
 	encoder := json.NewEncoder(protocol)
 	reader := bufio.NewReader(stdin)
@@ -325,8 +326,13 @@ func (s *checkServeState) check(reused bool) (response checkServeResponse) {
 			SemanticConfigPath:     os.Getenv(driver.SemanticConfigPathEnv),
 			FS:                     overlay,
 			IncrementalDiagnostics: true,
-			CheckLinkedPluginsOnly: true,
-			LendFrom:               lendFrom,
+			// Do not set CheckLinkedPluginsOnly: whenever a linked ProgramPlugin
+			// (including a CheckingProgramPlugin) is present, check-serve runs
+			// ApplyLinkedPlugins so typia/core transforms observe the same AST
+			// rewrites as one-shot check. Programs without any linked
+			// ProgramPlugin (including non-mutating CheckDiagnostics plugins)
+			// still borrow from LendFrom via pluginState.keepsASTs().
+			LendFrom: lendFrom,
 		})
 		s.closeRetired()
 		if err != nil {
@@ -348,7 +354,7 @@ func (s *checkServeState) check(reused bool) (response checkServeResponse) {
 		s.loads++
 		reused = false
 		prog = loaded
-		if prog.HasLinkedProgramPlugins() || prog.HasMutatingLinkedCheckPlugins() {
+		if prog.HasLinkedProgramPlugins() {
 			// Answered as one-shot check answers it, then discarded.
 			defer prog.Close()
 			linkedPlugins = prog.ApplyLinkedPlugins

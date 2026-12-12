@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
+	shimcore "github.com/microsoft/typescript-go/shim/core"
 	shimprinter "github.com/microsoft/typescript-go/shim/printer"
 	shimtspath "github.com/microsoft/typescript-go/shim/tspath"
 	"github.com/samchon/nestia/packages/core/native/plugin"
@@ -81,136 +83,169 @@ type transformRunOptions struct {
 // source map, diagnostics, and recorded metadata dependencies for resident
 // `transform-serve` generations.
 type fileTransformOutput struct {
-	text       string
-	sourceMap  string
-	typiaDiags []Diagnostic
-	coreDiags  []Diagnostic
-	deps       map[string]struct{}
-	depKeys    []string
-	unbounded  bool
+	text           string
+	sourceMap      string
+	typiaDiags     []Diagnostic
+	coreDiags      []Diagnostic
+	readDebugStack bool
+	debugStackVal  string
+	debugStackSet  bool
+	deps           map[string]struct{}
+	depKeys        []string
+	unbounded      bool
 }
 
 // transformProjectCache retains per-file source-to-source transform results
 // across resident `transform-serve` generations for one project. A generation
-// whose options, file membership, global-scope files, and module augmentations
-// match re-transforms only the reverse transitive closure of changed files.
+// whose options, file membership, default libraries, global-scope files, and
+// module augmentations match re-transforms only the reverse transitive closure
+// of changed files (including files whose resolved reference edges changed).
 type transformProjectCache struct {
-	initialized bool
-	cwd         string
-	tsconfig    string
-	pluginsJSON string
-	newLine     string
-	allFiles    map[string]programFileSnapshot
-	globalDiags []Diagnostic
-	files       map[string]*fileTransformOutput
+	graph            incrementalFileGraph
+	cwd              string
+	tsconfig         string
+	pluginsJSON      string
+	compilerOptions  *shimcore.CompilerOptions
+	bundledLibs      []string
+	graphConfigs     []string
+	graphGlobals     []string
+	resolutionInputs []string
+	graphEdges       map[string][]string
+	globalDiags      []Diagnostic
+	files            map[string]*fileTransformOutput
 }
 
 func newTransformProjectCache() *transformProjectCache {
 	return &transformProjectCache{
-		allFiles: map[string]programFileSnapshot{},
-		files:    map[string]*fileTransformOutput{},
+		graph: newIncrementalFileGraph(),
+		files: map[string]*fileTransformOutput{},
 	}
 }
 
 func (c *transformProjectCache) reset() {
-	c.initialized = false
+	c.graph.reset()
 	c.cwd = ""
 	c.tsconfig = ""
 	c.pluginsJSON = ""
-	c.newLine = ""
-	c.allFiles = map[string]programFileSnapshot{}
+	c.compilerOptions = nil
+	c.bundledLibs = nil
+	c.graphConfigs = nil
+	c.graphGlobals = nil
+	c.resolutionInputs = nil
+	c.graphEdges = nil
 	c.globalDiags = nil
 	c.files = map[string]*fileTransformOutput{}
+}
+
+func bundledLibraryNames(prog *driver.Program) []string {
+	if prog == nil || prog.TSProgram == nil {
+		return nil
+	}
+	var libs []string
+	for _, sf := range prog.TSProgram.SourceFiles() {
+		if sf != nil && strings.HasPrefix(string(sf.FileName()), "bundled:///") {
+			libs = append(libs, string(sf.FileName()))
+		}
+	}
+	sort.Strings(libs)
+	return libs
+}
+
+func canonicalTransformIdentity(prog *driver.Program, cwd, tsconfig string) (string, string) {
+	absCWD := cwd
+	if resolved, err := filepath.Abs(cwd); err == nil {
+		absCWD = filepath.Clean(resolved)
+	}
+	configKey := tsconfig
+	if prog != nil && prog.ParsedConfig != nil && prog.ParsedConfig.ParsedConfig != nil && prog.ParsedConfig.ParsedConfig.CompilerOptions != nil && prog.ParsedConfig.ParsedConfig.CompilerOptions.ConfigFilePath != "" {
+		configKey = string(prog.ParsedConfig.ParsedConfig.CompilerOptions.ConfigFilePath)
+	} else if !filepath.IsAbs(configKey) {
+		configKey = filepath.Clean(filepath.Join(absCWD, configKey))
+	}
+	return absCWD, configKey
+}
+
+func cloneTransformEdges(edges map[string][]string) map[string][]string {
+	if len(edges) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(edges))
+	for k, v := range edges {
+		out[k] = slices.Clone(v)
+	}
+	return out
 }
 
 func (c *transformProjectCache) selectAffected(
 	prog *driver.Program,
 	cwd string,
-	tsconfig string,
+	absCWD string,
+	configKey string,
 	pluginsJSON string,
+	options *shimcore.CompilerOptions,
+	bundledLibs []string,
+	graph *driver.TransformGraph,
 	currentFiles map[string]*shimast.SourceFile,
 	projectFiles []*shimast.SourceFile,
+	outputKeys map[string]string,
 ) (affected map[string]bool, changed map[string]bool, freshRefs map[string][]string, fullPass bool) {
-	newLine := fmt.Sprintf("%v", prog.TSProgram.Options().NewLine)
-	if !c.initialized ||
-		c.cwd != cwd ||
-		c.tsconfig != tsconfig ||
+	if !c.graph.initialized ||
+		c.cwd != absCWD ||
+		c.tsconfig != configKey ||
 		c.pluginsJSON != pluginsJSON ||
-		c.newLine != newLine ||
-		len(currentFiles) != len(c.allFiles) {
+		!reflect.DeepEqual(c.compilerOptions, options) ||
+		!slices.Equal(c.bundledLibs, bundledLibs) ||
+		graph == nil ||
+		!slices.Equal(c.graphConfigs, graph.Configs) ||
+		!slices.Equal(c.graphGlobals, graph.Globals) ||
+		!slices.Equal(c.resolutionInputs, graph.ResolutionInputs) {
 		return nil, nil, nil, true
 	}
-	changed = map[string]bool{}
-	for key, sf := range currentFiles {
-		prev, ok := c.allFiles[key]
+	// Detect module-resolution target shifts (e.g. package.json exports or
+	// symlink changes) that redirect an unchanged file's import to a different
+	// existing Program member without changing file text or membership count.
+	var extraChanged map[string]bool
+	for pathKey := range currentFiles {
+		outKey, ok := outputKeys[pathKey]
 		if !ok {
-			return nil, nil, nil, true
-		}
-		if sf == prev.file {
-			continue
-		}
-		text := sf.Text()
-		if text == prev.text {
-			prev.file = sf
-			c.allFiles[key] = prev
-			continue
-		}
-		if prev.affectsGlobal || fileAffectsGlobalOrAugments(sf) {
-			return nil, nil, nil, true
-		}
-		changed[key] = true
-	}
-	affected = map[string]bool{}
-	if len(changed) == 0 {
-		for _, sf := range projectFiles {
-			key := sourceFilePathKey(prog, sf)
-			if rec := c.files[key]; rec == nil || rec.unbounded {
-				affected[key] = true
+			if sf := currentFiles[pathKey]; sf != nil {
+				outKey = driver.TransformOutputKey(cwd, string(sf.FileName()))
 			}
 		}
-		return affected, changed, nil, false
-	}
-	freshRefs = make(map[string][]string, len(changed))
-	dependents := map[string][]string{}
-	for key, sf := range currentFiles {
-		var refs []string
-		if changed[key] {
-			refs = referencedPathKeys(prog, sf)
-			freshRefs[key] = refs
-		} else {
-			refs = c.allFiles[key].refs
-		}
-		for _, target := range refs {
-			dependents[target] = append(dependents[target], key)
-		}
-	}
-	for key, rec := range c.files {
-		for dep := range rec.deps {
-			dependents[dep] = append(dependents[dep], key)
-		}
-	}
-	queue := make([]string, 0, len(changed))
-	for key := range changed {
-		affected[key] = true
-		queue = append(queue, key)
-	}
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		for _, dep := range dependents[curr] {
-			if !affected[dep] {
-				affected[dep] = true
-				queue = append(queue, dep)
+		if !slices.Equal(c.graphEdges[outKey], graph.Edges[outKey]) {
+			if extraChanged == nil {
+				extraChanged = map[string]bool{}
 			}
+			extraChanged[pathKey] = true
 		}
 	}
-	for _, sf := range projectFiles {
-		key := sourceFilePathKey(prog, sf)
-		if rec := c.files[key]; rec == nil || rec.unbounded {
-			affected[key] = true
-		}
-	}
-	return affected, changed, freshRefs, false
+	return c.graph.selectAffected(
+		prog,
+		currentFiles,
+		projectFiles,
+		extraChanged,
+		func(visit func(string, map[string]struct{})) {
+			for key, rec := range c.files {
+				visit(key, rec.deps)
+			}
+		},
+		func(key string) bool {
+			rec := c.files[key]
+			if rec == nil || rec.unbounded {
+				return true
+			}
+			if rec.readDebugStack {
+				// Replaying a cached @nestia/core diagnostic that consulted
+				// NESTIA_NATIVE_DEBUG_STACK must record the same read in
+				// EnvironmentInputs and re-run if its value changed.
+				val, ok := prog.Env("NESTIA_NATIVE_DEBUG_STACK")
+				if val != rec.debugStackVal || ok != rec.debugStackSet {
+					return true
+				}
+			}
+			return false
+		},
+	)
 }
 
 func runTransform(args []string) int {
@@ -450,34 +485,43 @@ func runTransformProjectIncremental(
 		outputKeys[sourceFilePathKey(prog, sf)] = key
 	}
 
+	absCWD, configKey := canonicalTransformIdentity(prog, cwd, tsconfig)
+	options := prog.TSProgram.Options()
+	bundledLibs := bundledLibraryNames(prog)
 	currentFiles := nonBundledSourceFiles(prog)
-	affected, changed, freshRefs, fullPass := cache.selectAffected(prog, cwd, tsconfig, pluginsJSON, currentFiles, projectFiles)
+	affected, changed, freshRefs, fullPass := cache.selectAffected(
+		prog,
+		cwd,
+		absCWD,
+		configKey,
+		pluginsJSON,
+		options,
+		bundledLibs,
+		output.Graph,
+		currentFiles,
+		projectFiles,
+		outputKeys,
+	)
+	cache.graph.updateSnapshots(prog, currentFiles, changed, freshRefs, fullPass)
 	if fullPass {
-		cache.allFiles = make(map[string]programFileSnapshot, len(currentFiles))
-		for key, sf := range currentFiles {
-			cache.allFiles[key] = programFileSnapshot{
-				file:          sf,
-				text:          sf.Text(),
-				refs:          referencedPathKeys(prog, sf),
-				affectsGlobal: fileAffectsGlobalOrAugments(sf),
-			}
-		}
-		cache.cwd = cwd
-		cache.tsconfig = tsconfig
+		cache.cwd = absCWD
+		cache.tsconfig = configKey
 		cache.pluginsJSON = pluginsJSON
-		cache.newLine = fmt.Sprintf("%v", prog.TSProgram.Options().NewLine)
+		cache.compilerOptions = options
+		cache.bundledLibs = bundledLibs
 		cache.files = make(map[string]*fileTransformOutput, len(projectFiles))
 		cache.globalDiags = nil
+	}
+	if output.Graph != nil {
+		cache.graphConfigs = slices.Clone(output.Graph.Configs)
+		cache.graphGlobals = slices.Clone(output.Graph.Globals)
+		cache.resolutionInputs = slices.Clone(output.Graph.ResolutionInputs)
+		cache.graphEdges = cloneTransformEdges(output.Graph.Edges)
 	} else {
-		for key := range changed {
-			sf := currentFiles[key]
-			cache.allFiles[key] = programFileSnapshot{
-				file:          sf,
-				text:          sf.Text(),
-				refs:          freshRefs[key],
-				affectsGlobal: fileAffectsGlobalOrAugments(sf),
-			}
-		}
+		cache.graphConfigs = nil
+		cache.graphGlobals = nil
+		cache.resolutionInputs = nil
+		cache.graphEdges = nil
 	}
 
 	if fullPass || len(affected) > 0 {
@@ -561,21 +605,36 @@ func runTransformProjectIncremental(
 				}
 				sort.Strings(depKeys)
 			}
+			var readDebugStack bool
+			var debugStackVal string
+			var debugStackSet bool
+			if len(curCoreDiags) > 0 {
+				if recorded, ok := prog.PluginEnvironmentInputs()["NESTIA_NATIVE_DEBUG_STACK"]; ok {
+					readDebugStack = true
+					if recorded != nil {
+						debugStackVal = *recorded
+						debugStackSet = true
+					}
+				}
+			}
 			cache.files[pathKey] = &fileTransformOutput{
-				text:       text,
-				sourceMap:  sourceMap,
-				typiaDiags: curTypiaDiags,
-				coreDiags:  curCoreDiags,
-				deps:       curDeps,
-				depKeys:    depKeys,
-				unbounded:  curUnbounded,
+				text:           text,
+				sourceMap:      sourceMap,
+				typiaDiags:     curTypiaDiags,
+				coreDiags:      curCoreDiags,
+				readDebugStack: readDebugStack,
+				debugStackVal:  debugStackVal,
+				debugStackSet:  debugStackSet,
+				deps:           curDeps,
+				depKeys:        depKeys,
+				unbounded:      curUnbounded,
 			}
 		}
 		if fullPass || ranNonDecl {
 			cache.globalDiags = freshGlobalDiags
 		}
 	}
-	cache.initialized = true
+	cache.graph.initialized = true
 
 	var depsOut map[string][]string
 	emittedGlobal := false

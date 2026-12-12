@@ -23,6 +23,165 @@ type programFileSnapshot struct {
 	affectsGlobal bool
 }
 
+// incrementalFileGraph tracks non-bundled Program source snapshots across
+// resident generations and computes the reverse transitive closure of edited
+// files over both the compiler's `GetReferencedFilePaths` graph and recorded
+// per-file metadata dependencies. Shared by `analysisCache` (`check-serve`) and
+// `transformProjectCache` (`transform-serve`).
+type incrementalFileGraph struct {
+	initialized bool
+	allFiles    map[string]programFileSnapshot
+}
+
+func newIncrementalFileGraph() incrementalFileGraph {
+	return incrementalFileGraph{
+		allFiles: map[string]programFileSnapshot{},
+	}
+}
+
+func (g *incrementalFileGraph) reset() {
+	g.initialized = false
+	g.allFiles = map[string]programFileSnapshot{}
+}
+
+// selectAffected computes which target files must be re-transformed for prog.
+//
+// Parameters:
+//   - currentFiles: all non-bundled Program source files keyed by programPathKey.
+//   - targetFiles: the ordered subset of files that produce cached outputs/diagnostics.
+//   - extraChanged: optional set of path keys whose resolved references or external
+//     inputs changed even if their SourceFile text stayed identical.
+//   - visitCachedDeps: iterates every cached file's recorded metadata dependencies.
+//   - needsRun: reports whether a target file has no cached record, an unbounded
+//     dependency, or another per-file invalidation condition.
+func (g *incrementalFileGraph) selectAffected(
+	prog *driver.Program,
+	currentFiles map[string]*shimast.SourceFile,
+	targetFiles []*shimast.SourceFile,
+	extraChanged map[string]bool,
+	visitCachedDeps func(visit func(fileKey string, deps map[string]struct{})),
+	needsRun func(fileKey string) bool,
+) (affected map[string]bool, changed map[string]bool, freshRefs map[string][]string, fullPass bool) {
+	if !g.initialized || len(currentFiles) != len(g.allFiles) {
+		return nil, nil, nil, true
+	}
+	changed = map[string]bool{}
+	for key, sf := range currentFiles {
+		prev, ok := g.allFiles[key]
+		if !ok {
+			return nil, nil, nil, true
+		}
+		if extraChanged[key] {
+			if prev.affectsGlobal || fileAffectsGlobalOrAugments(sf) {
+				return nil, nil, nil, true
+			}
+			changed[key] = true
+			continue
+		}
+		if sf == prev.file {
+			continue
+		}
+		text := sf.Text()
+		if text == prev.text {
+			prev.file = sf
+			g.allFiles[key] = prev
+			continue
+		}
+		if prev.affectsGlobal || fileAffectsGlobalOrAugments(sf) {
+			return nil, nil, nil, true
+		}
+		changed[key] = true
+	}
+	affected = map[string]bool{}
+	if len(changed) == 0 {
+		for _, sf := range targetFiles {
+			if sf == nil {
+				continue
+			}
+			key := sourceFilePathKey(prog, sf)
+			if needsRun(key) {
+				affected[key] = true
+			}
+		}
+		return affected, changed, nil, false
+	}
+	freshRefs = make(map[string][]string, len(changed))
+	dependents := map[string][]string{}
+	for key, sf := range currentFiles {
+		var refs []string
+		if changed[key] {
+			refs = referencedPathKeys(prog, sf)
+			freshRefs[key] = refs
+		} else {
+			refs = g.allFiles[key].refs
+		}
+		for _, target := range refs {
+			dependents[target] = append(dependents[target], key)
+		}
+	}
+	visitCachedDeps(func(fileKey string, deps map[string]struct{}) {
+		for dep := range deps {
+			dependents[dep] = append(dependents[dep], fileKey)
+		}
+	})
+	queue := make([]string, 0, len(changed))
+	for key := range changed {
+		affected[key] = true
+		queue = append(queue, key)
+	}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for _, dep := range dependents[curr] {
+			if !affected[dep] {
+				affected[dep] = true
+				queue = append(queue, dep)
+			}
+		}
+	}
+	for _, sf := range targetFiles {
+		if sf == nil {
+			continue
+		}
+		key := sourceFilePathKey(prog, sf)
+		if !affected[key] && needsRun(key) {
+			affected[key] = true
+		}
+	}
+	return affected, changed, freshRefs, false
+}
+
+// updateSnapshots updates the stored file snapshots for the current generation.
+func (g *incrementalFileGraph) updateSnapshots(
+	prog *driver.Program,
+	currentFiles map[string]*shimast.SourceFile,
+	changed map[string]bool,
+	freshRefs map[string][]string,
+	fullPass bool,
+) {
+	if fullPass {
+		g.allFiles = make(map[string]programFileSnapshot, len(currentFiles))
+		for key, sf := range currentFiles {
+			g.allFiles[key] = programFileSnapshot{
+				file:          sf,
+				text:          sf.Text(),
+				refs:          referencedPathKeys(prog, sf),
+				affectsGlobal: fileAffectsGlobalOrAugments(sf),
+			}
+		}
+		return
+	}
+	for key := range changed {
+		sf := currentFiles[key]
+		g.allFiles[key] = programFileSnapshot{
+			file:          sf,
+			text:          sf.Text(),
+			refs:          freshRefs[key],
+			affectsGlobal: fileAffectsGlobalOrAugments(sf),
+		}
+	}
+}
+
 // fileAnalysisRecord holds one emitted file's cached analysis transform
 // diagnostics and metadata dependencies from its last transform execution.
 type fileAnalysisRecord struct {
@@ -51,24 +210,16 @@ type fileAnalysisRecord struct {
 //     immediately after the first emitted file's typia diagnostics, matching
 //     cold `check` byte-for-byte.
 type analysisCache struct {
-	initialized bool
-	allFiles    map[string]programFileSnapshot
+	graph       incrementalFileGraph
 	globalDiags []Diagnostic
 	files       map[string]*fileAnalysisRecord
 }
 
 func newAnalysisCache() *analysisCache {
 	return &analysisCache{
-		allFiles: map[string]programFileSnapshot{},
-		files:    map[string]*fileAnalysisRecord{},
+		graph: newIncrementalFileGraph(),
+		files: map[string]*fileAnalysisRecord{},
 	}
-}
-
-func (c *analysisCache) reset() {
-	c.initialized = false
-	c.allFiles = map[string]programFileSnapshot{}
-	c.globalDiags = nil
-	c.files = map[string]*fileAnalysisRecord{}
 }
 
 // fileAffectsGlobalOrAugments reports whether editing file can affect types in
@@ -152,97 +303,6 @@ func nonBundledSourceFiles(prog *driver.Program) map[string]*shimast.SourceFile 
 	return out
 }
 
-// selectAffected computes which emitted files must be re-transformed for prog.
-// When fullPass is true, every emitted file must run and freshRefs is nil.
-// Otherwise affected holds the exact subset of emitted file keys to run, and
-// changed/freshRefs hold the changed files and their recomputed references.
-func (c *analysisCache) selectAffected(
-	prog *driver.Program,
-	emitFiles []*shimast.SourceFile,
-	currentFiles map[string]*shimast.SourceFile,
-) (affected map[string]bool, changed map[string]bool, freshRefs map[string][]string, fullPass bool) {
-	if !c.initialized || len(currentFiles) != len(c.allFiles) {
-		return nil, nil, nil, true
-	}
-	changed = map[string]bool{}
-	for key, sf := range currentFiles {
-		prev, ok := c.allFiles[key]
-		if !ok {
-			return nil, nil, nil, true
-		}
-		if sf == prev.file {
-			continue
-		}
-		text := sf.Text()
-		if text == prev.text {
-			prev.file = sf
-			c.allFiles[key] = prev
-			continue
-		}
-		if prev.affectsGlobal || fileAffectsGlobalOrAugments(sf) {
-			return nil, nil, nil, true
-		}
-		changed[key] = true
-	}
-	affected = map[string]bool{}
-	if len(changed) == 0 {
-		for _, sf := range emitFiles {
-			if sf == nil {
-				continue
-			}
-			key := sourceFilePathKey(prog, sf)
-			if rec := c.files[key]; rec == nil || rec.unbounded {
-				affected[key] = true
-			}
-		}
-		return affected, changed, nil, false
-	}
-	freshRefs = make(map[string][]string, len(changed))
-	dependents := map[string][]string{}
-	for key, sf := range currentFiles {
-		var refs []string
-		if changed[key] {
-			refs = referencedPathKeys(prog, sf)
-			freshRefs[key] = refs
-		} else {
-			refs = c.allFiles[key].refs
-		}
-		for _, target := range refs {
-			dependents[target] = append(dependents[target], key)
-		}
-	}
-	for key, rec := range c.files {
-		for dep := range rec.deps {
-			dependents[dep] = append(dependents[dep], key)
-		}
-	}
-	queue := make([]string, 0, len(changed))
-	for key := range changed {
-		affected[key] = true
-		queue = append(queue, key)
-	}
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		for _, dep := range dependents[curr] {
-			if !affected[dep] {
-				affected[dep] = true
-				queue = append(queue, dep)
-			}
-		}
-	}
-	for _, sf := range emitFiles {
-		if sf == nil {
-			continue
-		}
-		key := sourceFilePathKey(prog, sf)
-		if rec := c.files[key]; rec == nil || rec.unbounded {
-			affected[key] = true
-		}
-	}
-	return affected, changed, freshRefs, false
-}
-
 // run executes typia and @nestia/core analysis transforms only for affected
 // files, updates the cache, and returns the complete diagnostic list in cold-
 // check order along with the count of files actually transformed.
@@ -252,29 +312,25 @@ func (c *analysisCache) run(
 	emitFiles []*shimast.SourceFile,
 ) ([]Diagnostic, int) {
 	currentFiles := nonBundledSourceFiles(prog)
-	affected, changed, freshRefs, fullPass := c.selectAffected(prog, emitFiles, currentFiles)
-	if fullPass {
-		c.allFiles = make(map[string]programFileSnapshot, len(currentFiles))
-		for key, sf := range currentFiles {
-			c.allFiles[key] = programFileSnapshot{
-				file:          sf,
-				text:          sf.Text(),
-				refs:          referencedPathKeys(prog, sf),
-				affectsGlobal: fileAffectsGlobalOrAugments(sf),
+	affected, changed, freshRefs, fullPass := c.graph.selectAffected(
+		prog,
+		currentFiles,
+		emitFiles,
+		nil,
+		func(visit func(string, map[string]struct{})) {
+			for key, rec := range c.files {
+				visit(key, rec.deps)
 			}
-		}
+		},
+		func(key string) bool {
+			rec := c.files[key]
+			return rec == nil || rec.unbounded
+		},
+	)
+	c.graph.updateSnapshots(prog, currentFiles, changed, freshRefs, fullPass)
+	if fullPass {
 		c.files = make(map[string]*fileAnalysisRecord, len(emitFiles))
 		c.globalDiags = nil
-	} else {
-		for key := range changed {
-			sf := currentFiles[key]
-			c.allFiles[key] = programFileSnapshot{
-				file:          sf,
-				text:          sf.Text(),
-				refs:          freshRefs[key],
-				affectsGlobal: fileAffectsGlobalOrAugments(sf),
-			}
-		}
 	}
 
 	transformed := 0
@@ -358,7 +414,7 @@ func (c *analysisCache) run(
 			c.globalDiags = freshGlobalDiags
 		}
 	}
-	c.initialized = true
+	c.graph.initialized = true
 
 	var diags []Diagnostic
 	emittedGlobal := false

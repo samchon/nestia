@@ -71,6 +71,7 @@ func runTransformServe(args []string) int {
 	}
 	defer state.close()
 	memory := residentmemory.New(nil, residentmemory.IdlePeriod)
+	defer memory.BeforeRequest()
 	protocol, errOut := stdout, stderr
 	encoder := json.NewEncoder(protocol)
 	reader := bufio.NewReader(stdin)
@@ -192,9 +193,7 @@ func (s *transformServeState) commit(project string, prog *driver.Program, lenda
 		return
 	}
 	_ = prog.Close()
-	if cache := s.caches[project]; cache != nil {
-		cache.reset()
-	}
+	delete(s.caches, project)
 }
 
 func (s *transformServeState) release(project string) {
@@ -210,6 +209,7 @@ func (s *transformServeState) close() {
 		s.release(project)
 	}
 	s.caches = nil
+	s.parsedFiles = nil
 }
 
 func applyTransformRequestEnvironment(environment map[string]*string) (func(), error) {
