@@ -8,10 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
+	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
+	shimcore "github.com/microsoft/typescript-go/shim/core"
 	shimprinter "github.com/microsoft/typescript-go/shim/printer"
+	shimtspath "github.com/microsoft/typescript-go/shim/tspath"
 	"github.com/samchon/nestia/packages/core/native/plugin"
 	"github.com/samchon/ttsc/packages/ttsc/driver"
 	schemametadata "github.com/samchon/typia/packages/typia/native/core/schemas/metadata"
@@ -65,7 +70,193 @@ type transformCompilerDiagnostic struct {
 	MessageText string  `json:"messageText"`
 }
 
+// transformRunOptions carries optional resident-host reuse parameters for
+// runTransformWithOptions. One-shot `transform` leaves every field zero.
+type transformRunOptions struct {
+	lendFrom               *driver.Program
+	parsedFiles            *shimcompiler.ParsedFileCache
+	incrementalDiagnostics bool
+	cache                  *transformProjectCache
+}
+
+// fileTransformOutput caches one file's source-to-source TypeScript output,
+// source map, diagnostics, and recorded metadata dependencies for resident
+// `transform-serve` generations.
+type fileTransformOutput struct {
+	text           string
+	sourceMap      string
+	typiaDiags     []Diagnostic
+	coreDiags      []Diagnostic
+	readDebugStack bool
+	debugStackVal  string
+	debugStackSet  bool
+	deps           map[string]struct{}
+	depKeys        []string
+	unbounded      bool
+}
+
+// transformProjectCache retains per-file source-to-source transform results
+// across resident `transform-serve` generations for one project. A generation
+// whose options, file membership, default libraries, global-scope files, and
+// module augmentations match re-transforms only the reverse transitive closure
+// of changed files (including files whose resolved reference edges changed).
+type transformProjectCache struct {
+	graph            incrementalFileGraph
+	cwd              string
+	tsconfig         string
+	pluginsJSON      string
+	compilerOptions  *shimcore.CompilerOptions
+	bundledLibs      []string
+	graphConfigs     []string
+	graphGlobals     []string
+	resolutionInputs []string
+	graphEdges       map[string][]string
+	globalDiags      []Diagnostic
+	files            map[string]*fileTransformOutput
+}
+
+func newTransformProjectCache() *transformProjectCache {
+	return &transformProjectCache{
+		graph: newIncrementalFileGraph(),
+		files: map[string]*fileTransformOutput{},
+	}
+}
+
+func (c *transformProjectCache) reset() {
+	c.graph.reset()
+	c.cwd = ""
+	c.tsconfig = ""
+	c.pluginsJSON = ""
+	c.compilerOptions = nil
+	c.bundledLibs = nil
+	c.graphConfigs = nil
+	c.graphGlobals = nil
+	c.resolutionInputs = nil
+	c.graphEdges = nil
+	c.globalDiags = nil
+	c.files = map[string]*fileTransformOutput{}
+}
+
+func bundledLibraryNames(prog *driver.Program) []string {
+	if prog == nil || prog.TSProgram == nil {
+		return nil
+	}
+	var libs []string
+	for _, sf := range prog.TSProgram.SourceFiles() {
+		if sf != nil && strings.HasPrefix(string(sf.FileName()), "bundled:///") {
+			libs = append(libs, string(sf.FileName()))
+		}
+	}
+	sort.Strings(libs)
+	return libs
+}
+
+func canonicalTransformIdentity(prog *driver.Program, cwd, tsconfig string) (string, string) {
+	absCWD := cwd
+	if resolved, err := filepath.Abs(cwd); err == nil {
+		absCWD = filepath.Clean(resolved)
+	}
+	configKey := tsconfig
+	if prog != nil && prog.ParsedConfig != nil && prog.ParsedConfig.ParsedConfig != nil && prog.ParsedConfig.ParsedConfig.CompilerOptions != nil && prog.ParsedConfig.ParsedConfig.CompilerOptions.ConfigFilePath != "" {
+		configKey = string(prog.ParsedConfig.ParsedConfig.CompilerOptions.ConfigFilePath)
+	} else if !filepath.IsAbs(configKey) {
+		configKey = filepath.Clean(filepath.Join(absCWD, configKey))
+	}
+	return absCWD, configKey
+}
+
+func cloneTransformEdges(edges map[string][]string) map[string][]string {
+	if len(edges) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(edges))
+	for k, v := range edges {
+		out[k] = slices.Clone(v)
+	}
+	return out
+}
+
+func (c *transformProjectCache) selectAffected(
+	prog *driver.Program,
+	cwd string,
+	absCWD string,
+	configKey string,
+	pluginsJSON string,
+	options *shimcore.CompilerOptions,
+	bundledLibs []string,
+	graph *driver.TransformGraph,
+	currentFiles map[string]*shimast.SourceFile,
+	projectFiles []*shimast.SourceFile,
+	outputKeys map[string]string,
+) (affected map[string]bool, changed map[string]bool, freshRefs map[string][]string, fullPass bool) {
+	if !c.graph.initialized ||
+		c.cwd != absCWD ||
+		c.tsconfig != configKey ||
+		c.pluginsJSON != pluginsJSON ||
+		!reflect.DeepEqual(c.compilerOptions, options) ||
+		!slices.Equal(c.bundledLibs, bundledLibs) ||
+		graph == nil ||
+		!slices.Equal(c.graphConfigs, graph.Configs) ||
+		!slices.Equal(c.graphGlobals, graph.Globals) ||
+		!slices.Equal(c.resolutionInputs, graph.ResolutionInputs) {
+		return nil, nil, nil, true
+	}
+	// Detect module-resolution target shifts (e.g. package.json exports or
+	// symlink changes) that redirect an unchanged file's import to a different
+	// existing Program member without changing file text or membership count.
+	var extraChanged map[string]bool
+	for pathKey := range currentFiles {
+		outKey, ok := outputKeys[pathKey]
+		if !ok {
+			if sf := currentFiles[pathKey]; sf != nil {
+				outKey = driver.TransformOutputKey(cwd, string(sf.FileName()))
+			}
+		}
+		if !slices.Equal(c.graphEdges[outKey], graph.Edges[outKey]) {
+			if extraChanged == nil {
+				extraChanged = map[string]bool{}
+			}
+			extraChanged[pathKey] = true
+		}
+	}
+	return c.graph.selectAffected(
+		prog,
+		currentFiles,
+		projectFiles,
+		extraChanged,
+		func(visit func(string, map[string]struct{})) {
+			for key, rec := range c.files {
+				visit(key, rec.deps)
+			}
+		},
+		func(key string) bool {
+			rec := c.files[key]
+			if rec == nil || rec.unbounded {
+				return true
+			}
+			if rec.readDebugStack {
+				// Replaying a cached @nestia/core diagnostic that consulted
+				// NESTIA_NATIVE_DEBUG_STACK must record the same read in
+				// EnvironmentInputs and re-run if its value changed.
+				val, ok := prog.Env("NESTIA_NATIVE_DEBUG_STACK")
+				if val != rec.debugStackVal || ok != rec.debugStackSet {
+					return true
+				}
+			}
+			return false
+		},
+	)
+}
+
 func runTransform(args []string) int {
+	status, prog, _ := runTransformWithOptions(args, transformRunOptions{})
+	if prog != nil {
+		_ = prog.Close()
+	}
+	return status
+}
+
+func runTransformWithOptions(args []string, opts transformRunOptions) (int, *driver.Program, bool) {
 	fs := flag.NewFlagSet("transform", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	file := fs.String("file", "", "absolute or cwd-relative path of the .ts file to transform")
@@ -75,34 +266,48 @@ func runTransform(args []string) int {
 	output := fs.String("output", "ts", "transform output kind: ts")
 	pluginsJSON := fs.String("plugins-json", "", "ordered ttsc plugin payload")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return 2, nil, false
 	}
 	if *output != "ts" {
 		fmt.Fprintf(stderr, "ttsc-nestia transform: unknown --output value %q\n", *output)
-		return 2
+		return 2, nil, false
 	}
 	plan, err := plugin.ParsePlan(*pluginsJSON)
 	if err != nil {
 		fmt.Fprintf(stderr, "ttsc-nestia transform: %v\n", err)
-		return 2
+		return 2, nil, false
 	}
 
 	cwd, ok := resolveCWD("ttsc-nestia transform", *cwdOverride)
 	if !ok {
-		return 2
+		return 2, nil, false
 	}
 	prog, diags, err := driver.LoadProgram(cwd, *tsconfigPath, driver.LoadProgramOptions{
-		ForceEmit: true,
+		ForceEmit:              true,
+		SemanticConfigPath:     os.Getenv(driver.SemanticConfigPathEnv),
+		LendFrom:               opts.lendFrom,
+		ParsedFiles:            opts.parsedFiles,
+		IncrementalDiagnostics: opts.incrementalDiagnostics,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ttsc-nestia transform: %v\n", err)
-		return 2
+		if prog != nil {
+			_ = prog.Close()
+		}
+		return 2, nil, false
 	}
 	if len(diags) > 0 {
 		driver.WritePrettyDiagnostics(stderr, diags, cwd)
-		return 2
+		if driver.CountErrors(diags) > 0 {
+			if prog != nil {
+				_ = prog.Close()
+			}
+			return 2, nil, false
+		}
 	}
-	defer prog.Close()
+	if prog == nil {
+		return 2, nil, false
+	}
 	releaseTypiaRegistries := registerTypiaDefaultLibraryClassifier(prog)
 	defer releaseTypiaRegistries()
 
@@ -111,31 +316,47 @@ func runTransform(args []string) int {
 	// and a changed SourceFile is printed back as TypeScript (no JS script
 	// transformers), mirroring typia's `transform` subcommand. Injected namespace
 	// imports stay as ES imports the caller can type-strip per file.
+	contributorTransforms, contributorDiags := collectContributorEmitTransforms(prog, plan)
+	if len(contributorDiags) > 0 {
+		WriteTypiaTransformDiagnostics(stderr, contributorDiags, cwd)
+		return 3, prog, false
+	}
+	// typia's and core's transformers report a change by returning a new
+	// SourceFile. A contributor may edit the tree in place and return the one it
+	// was given, as @nestia/sdk's metadata pass does, so with one active an
+	// unchanged pointer proves nothing and the Program must not be lent.
+	rebuilding := len(contributorTransforms) == 0
+	lendable := rebuilding && prog.CanLend()
+
+	if *file == "" {
+		if *out != "" {
+			fmt.Fprintln(stderr, "ttsc-nestia transform: --out requires --file")
+			return 2, prog, lendable
+		}
+		if opts.cache != nil && rebuilding && prog.SourcePreamble == "" && !prog.HasLinkedProgramPlugins() {
+			status := runTransformProjectIncremental(prog, cwd, *tsconfigPath, *pluginsJSON, plan, opts.cache)
+			return status, prog, lendable
+		}
+		if opts.cache != nil {
+			opts.cache.reset()
+		}
+		transformDiags := []Diagnostic{}
+		addDiagnostic := func(diag Diagnostic) {
+			transformDiags = append(transformDiags, diag)
+		}
+		typiaTransform := nestiaTypiaNodeTransform(prog, readTypiaPluginOptions(plan), addDiagnostic)
+		coreTransform := nestiaCoreNodeTransform(prog, plan, addDiagnostic)
+		transforms := append([]driver.PluginTransform{typiaTransform, coreTransform}, contributorTransforms...)
+		return runTransformProject(prog, cwd, transforms, rebuilding, &transformDiags), prog, lendable
+	}
+
 	transformDiags := []Diagnostic{}
 	addDiagnostic := func(diag Diagnostic) {
 		transformDiags = append(transformDiags, diag)
 	}
 	typiaTransform := nestiaTypiaNodeTransform(prog, readTypiaPluginOptions(plan), addDiagnostic)
 	coreTransform := nestiaCoreNodeTransform(prog, plan, addDiagnostic)
-	contributorTransforms, contributorDiags := collectContributorEmitTransforms(prog, plan)
-	if len(contributorDiags) > 0 {
-		WriteTypiaTransformDiagnostics(stderr, contributorDiags, cwd)
-		return 3
-	}
 	transforms := append([]driver.PluginTransform{typiaTransform, coreTransform}, contributorTransforms...)
-	// typia's and core's transformers report a change by returning a new
-	// SourceFile. A contributor may edit the tree in place and return the one it
-	// was given, as @nestia/sdk's metadata pass does, so with one active an
-	// unchanged pointer proves nothing.
-	rebuilding := len(contributorTransforms) == 0
-
-	if *file == "" {
-		if *out != "" {
-			fmt.Fprintln(stderr, "ttsc-nestia transform: --out requires --file")
-			return 2
-		}
-		return runTransformProject(prog, cwd, transforms, rebuilding, &transformDiags)
-	}
 
 	absFile := *file
 	if !filepath.IsAbs(absFile) {
@@ -145,14 +366,14 @@ func runTransform(args []string) int {
 	target := prog.SourceFile(absFile)
 	if target == nil {
 		fmt.Fprintf(stderr, "ttsc-nestia transform: source file is not in program: %s\n", absFile)
-		return 2
+		return 2, prog, lendable
 	}
 	text, _ := transformFileToTypeScript(prog, transforms, rebuilding, target)
 	if len(transformDiags) > 0 {
 		WriteTypiaTransformDiagnostics(stderr, transformDiags, cwd)
-		return 3
+		return 3, prog, lendable
 	}
-	return writeSingleOutput(text, *out)
+	return writeSingleOutput(text, *out), prog, lendable
 }
 
 func runTransformProject(
@@ -222,6 +443,237 @@ func runTransformProject(
 	for _, diag := range *transformDiags {
 		output.Diagnostics = append(output.Diagnostics, transformDiagnosticToCompilerDiagnostic(diag))
 	}
+	if err := json.NewEncoder(stdout).Encode(output); err != nil {
+		fmt.Fprintf(stderr, "ttsc-nestia transform: encode output: %v\n", err)
+		return 3
+	}
+	if len(output.Diagnostics) > 0 {
+		return 3
+	}
+	return 0
+}
+
+// runTransformProjectIncremental answers a resident `transform-serve` project
+// generation, reusing cached TypeScript output, source maps, dependencies and
+// diagnostics for files proved unaffected by the edit while computing a fresh
+// Graph and EnvironmentInputs from prog.
+func runTransformProjectIncremental(
+	prog *driver.Program,
+	cwd string,
+	tsconfig string,
+	pluginsJSON string,
+	plan plugin.Plan,
+	cache *transformProjectCache,
+) int {
+	output := transformProjectOutput{
+		Diagnostics: []transformCompilerDiagnostic{},
+		TypeScript:  map[string]string{},
+	}
+	output.Graph = driver.NewTransformGraph(prog, cwd)
+
+	projectFiles := []*shimast.SourceFile{}
+	outputKeys := map[string]string{}
+	for _, sf := range prog.TSProgram.SourceFiles() {
+		if sf == nil || sf.IsDeclarationFile {
+			continue
+		}
+		key := driver.TransformOutputKey(cwd, string(sf.FileName()))
+		if filepath.IsAbs(key) || key == ".." || strings.HasPrefix(key, "../") {
+			continue
+		}
+		projectFiles = append(projectFiles, sf)
+		outputKeys[sourceFilePathKey(prog, sf)] = key
+	}
+
+	absCWD, configKey := canonicalTransformIdentity(prog, cwd, tsconfig)
+	options := prog.TSProgram.Options()
+	bundledLibs := bundledLibraryNames(prog)
+	currentFiles := nonBundledSourceFiles(prog)
+	affected, changed, freshRefs, fullPass := cache.selectAffected(
+		prog,
+		cwd,
+		absCWD,
+		configKey,
+		pluginsJSON,
+		options,
+		bundledLibs,
+		output.Graph,
+		currentFiles,
+		projectFiles,
+		outputKeys,
+	)
+	cache.graph.updateSnapshots(prog, currentFiles, changed, freshRefs, fullPass)
+	if fullPass {
+		cache.cwd = absCWD
+		cache.tsconfig = configKey
+		cache.pluginsJSON = pluginsJSON
+		cache.compilerOptions = options
+		cache.bundledLibs = bundledLibs
+		cache.files = make(map[string]*fileTransformOutput, len(projectFiles))
+		cache.globalDiags = nil
+	}
+	if output.Graph != nil {
+		cache.graphConfigs = slices.Clone(output.Graph.Configs)
+		cache.graphGlobals = slices.Clone(output.Graph.Globals)
+		cache.resolutionInputs = slices.Clone(output.Graph.ResolutionInputs)
+		cache.graphEdges = cloneTransformEdges(output.Graph.Edges)
+	} else {
+		cache.graphConfigs = nil
+		cache.graphGlobals = nil
+		cache.resolutionInputs = nil
+		cache.graphEdges = nil
+	}
+
+	if fullPass || len(affected) > 0 {
+		var currentPathKey string
+		var currentOutKey string
+		var curTypiaDiags []Diagnostic
+		var curCoreDiags []Diagnostic
+		var freshGlobalDiags []Diagnostic
+		var curDeps map[string]struct{}
+		var curUnbounded bool
+		ranNonDecl := false
+
+		collector := newTransformDependencyCollector(cwd, func(fileName string) bool {
+			sf := prog.TSProgram.GetSourceFile(
+				shimtspath.ToRootedFilePath(fileName, prog.TSProgram.GetCurrentDirectory()),
+			)
+			return sf != nil && prog.TSProgram.IsLibFile(sf)
+		})
+		recordDep := func(fileName string) {
+			if currentPathKey == "" || fileName == "" || strings.Contains(fileName, "://") {
+				return
+			}
+			depKey := programPathKey(prog, fileName)
+			if depKey != "" && depKey != currentPathKey {
+				curDeps[depKey] = struct{}{}
+			}
+		}
+		onTouch := func(fileName string) {
+			collector.Touch(fileName)
+			recordDep(fileName)
+		}
+		schemametadata.MetadataDependency_listen(prog.Checker, schemametadata.MetadataDependency_IListener{
+			File:   onTouch,
+			Callee: onTouch,
+			Unbounded: func() {
+				if currentPathKey != "" {
+					curUnbounded = true
+				}
+			},
+		})
+		defer schemametadata.MetadataDependency_release(prog.Checker)
+
+		typiaTransform := nestiaTypiaNodeTransform(prog, readTypiaPluginOptions(plan), func(diag Diagnostic) {
+			curTypiaDiags = append(curTypiaDiags, diag)
+		})
+		coreTransform := nestiaCoreNodeTransform(prog, plan, func(diag Diagnostic) {
+			if diag.File == "" {
+				freshGlobalDiags = append(freshGlobalDiags, diag)
+				return
+			}
+			curCoreDiags = append(curCoreDiags, diag)
+		})
+		transforms := []driver.PluginTransform{typiaTransform, coreTransform}
+
+		for _, sf := range projectFiles {
+			pathKey := sourceFilePathKey(prog, sf)
+			if !fullPass && !affected[pathKey] {
+				continue
+			}
+			if !sf.IsDeclarationFile {
+				ranNonDecl = true
+			}
+			outKey := outputKeys[pathKey]
+			currentPathKey = pathKey
+			currentOutKey = outKey
+			curTypiaDiags = nil
+			curCoreDiags = nil
+			curDeps = map[string]struct{}{}
+			curUnbounded = false
+
+			collector.Begin(currentOutKey)
+			text, sourceMap := transformFileToTypeScript(prog, transforms, true, sf)
+			collector.End()
+			currentPathKey = ""
+
+			var depKeys []string
+			if touched := collector.files[outKey]; len(touched) > 0 {
+				depKeys = make([]string, 0, len(touched))
+				for dep := range touched {
+					depKeys = append(depKeys, dep)
+				}
+				sort.Strings(depKeys)
+			}
+			var readDebugStack bool
+			var debugStackVal string
+			var debugStackSet bool
+			if len(curCoreDiags) > 0 {
+				if recorded, ok := prog.PluginEnvironmentInputs()["NESTIA_NATIVE_DEBUG_STACK"]; ok {
+					readDebugStack = true
+					if recorded != nil {
+						debugStackVal = *recorded
+						debugStackSet = true
+					}
+				}
+			}
+			cache.files[pathKey] = &fileTransformOutput{
+				text:           text,
+				sourceMap:      sourceMap,
+				typiaDiags:     curTypiaDiags,
+				coreDiags:      curCoreDiags,
+				readDebugStack: readDebugStack,
+				debugStackVal:  debugStackVal,
+				debugStackSet:  debugStackSet,
+				deps:           curDeps,
+				depKeys:        depKeys,
+				unbounded:      curUnbounded,
+			}
+		}
+		if fullPass || ranNonDecl {
+			cache.globalDiags = freshGlobalDiags
+		}
+	}
+	cache.graph.initialized = true
+
+	var depsOut map[string][]string
+	emittedGlobal := false
+	for _, sf := range projectFiles {
+		pathKey := sourceFilePathKey(prog, sf)
+		outKey := outputKeys[pathKey]
+		rec := cache.files[pathKey]
+		if rec == nil {
+			continue
+		}
+		output.TypeScript[outKey] = rec.text
+		if rec.sourceMap != "" {
+			if output.SourceMaps == nil {
+				output.SourceMaps = map[string]json.RawMessage{}
+			}
+			output.SourceMaps[outKey] = json.RawMessage(rec.sourceMap)
+		}
+		if len(rec.depKeys) > 0 {
+			if depsOut == nil {
+				depsOut = map[string][]string{}
+			}
+			depsOut[outKey] = rec.depKeys
+		}
+		for _, diag := range rec.typiaDiags {
+			output.Diagnostics = append(output.Diagnostics, transformDiagnosticToCompilerDiagnostic(diag))
+		}
+		if !emittedGlobal && !sf.IsDeclarationFile {
+			for _, diag := range cache.globalDiags {
+				output.Diagnostics = append(output.Diagnostics, transformDiagnosticToCompilerDiagnostic(diag))
+			}
+			emittedGlobal = true
+		}
+		for _, diag := range rec.coreDiags {
+			output.Diagnostics = append(output.Diagnostics, transformDiagnosticToCompilerDiagnostic(diag))
+		}
+	}
+	output.Dependencies = depsOut
+	output.EnvironmentInputs = prog.PluginEnvironmentInputs()
+
 	if err := json.NewEncoder(stdout).Encode(output); err != nil {
 		fmt.Fprintf(stderr, "ttsc-nestia transform: encode output: %v\n", err)
 		return 3

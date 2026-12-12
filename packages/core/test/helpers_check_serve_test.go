@@ -26,13 +26,18 @@ type checkServeReply struct {
 	Stdout    string `json:"stdout"`
 	Stderr    string `json:"stderr"`
 	Telemetry struct {
-		PID            int  `json:"pid"`
-		ProgramLoads   int  `json:"programLoads"`
-		ProgramUpdates int  `json:"programUpdates"`
-		Reused         bool `json:"reused"`
+		PID                    int  `json:"pid"`
+		ProgramLoads           int  `json:"programLoads"`
+		ProgramUpdates         int  `json:"programUpdates"`
+		Reused                 bool `json:"reused"`
+		IncrementalDiagnostics bool `json:"incrementalDiagnostics"`
+		TransformedFiles       int  `json:"transformedFiles"`
 	} `json:"telemetry"`
-	ProgramFiles                  []string `json:"programFiles"`
-	TypeScriptDiagnosticsReported *bool    `json:"typeScriptDiagnosticsReported"`
+	ProgramFiles                  []string          `json:"programFiles"`
+	TypeScriptDiagnosticsReported *bool             `json:"typeScriptDiagnosticsReported"`
+	WorkspaceOwner                string            `json:"workspaceOwner"`
+	WorkspaceConfigs              []string          `json:"workspaceConfigs"`
+	WorkspaceInputs               map[string]string `json:"workspaceInputs"`
 }
 
 // scriptedRequests feeds one step per Read. The host's line reader asks for

@@ -102,6 +102,11 @@ func runBuild(args []string) (status int) {
 	}
 	if len(diags) > 0 {
 		driver.WritePrettyDiagnostics(stderr, diags, cwd)
+		if driver.CountErrors(diags) > 0 {
+			return 2
+		}
+	}
+	if prog == nil {
 		return 2
 	}
 	if profile {
@@ -110,13 +115,16 @@ func runBuild(args []string) (status int) {
 	if diags := prog.Diagnostics(); len(diags) > 0 {
 		profileBuildStep(profile, "diagnostics", started)
 		driver.WritePrettyDiagnostics(stderr, diags, cwd)
-		return 2
+		if driver.CountErrors(diags) > 0 {
+			return 2
+		}
+	} else {
+		profileBuildStep(profile, "diagnostics", started)
 	}
-	profileBuildStep(profile, "diagnostics", started)
 
 	shouldEmit := !prog.ParsedConfig.ParsedConfig.CompilerOptions.NoEmit.IsTrue()
 	if !shouldEmit {
-		status, _ = analyzeProgram(prog, analysisOptions{
+		status, _, _ = analyzeProgram(prog, analysisOptions{
 			TSConfig: *tsconfigPath, CWD: cwd, Plan: plan, Quiet: *quiet, Profile: profile,
 		}, prog.ApplyLinkedPlugins)
 		if status == 0 {
