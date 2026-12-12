@@ -18,8 +18,8 @@ catalogs:
     rxjs: ^7.1.0
   samchon:
     # Keep the native Go transform aligned with the resolved runtime (#1663).
-    typia: ^15.5.0
-    '@typia/interface': &typia ^15.5.0
+    typia: &typia ^15.5.0
+    '@typia/interface': *typia
     '@typia/utils': *typia
     tgrid: ^1.2.1
     tstl: ^3.0.0
