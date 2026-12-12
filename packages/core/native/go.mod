@@ -10,7 +10,7 @@ require (
 	github.com/microsoft/typescript-go/shim/printer v0.0.0
 	github.com/microsoft/typescript-go/shim/scanner v0.0.0
 	github.com/samchon/ttsc/packages/ttsc v0.0.0
-	github.com/samchon/typia/packages/typia/native v0.0.0-20261124193410-50fab57e0b07
+	github.com/samchon/typia/packages/typia/native v0.0.0-20261212110254-6fc4402c2ffb
 )
 
 require (
