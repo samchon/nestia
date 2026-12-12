@@ -122,7 +122,8 @@ func writeFixtureFile(t *testing.T, target, content string) {
 //  3. Switch the external rule file to "error" and send req.External: assert
 //     status 2 on the same Program (loads=1, updates=0, reused=true,
 //     transformedFiles=0) with cleared workspace delegation.
-//  4. Switch the external rule file to "ok" and send req.External: assert
+//  4. Switch the external rule file to "ok", varying the file name's case
+//     where the file system resolves both spellings. Assert
 //     status 0, transformedFiles=0, and restored workspace delegation; also
 //     verify one-shot check succeeds on warning-only diagnostics.
 //
@@ -171,14 +172,22 @@ export class HealthController {
 
 	pluginsJSON := `[{"name":"@nestia/core","stage":"transform","config":{"transform":"@nestia/core/lib/transform","validate":"assert","stringify":"assert"}}]`
 	args := []string{"--cwd", root, "--tsconfig", "tsconfig.json", "--plugins-json", pluginsJSON}
-	extReq := `{"changed":["` + filepath.ToSlash(ruleFile) + `"],"external":["` + filepath.ToSlash(ruleFile) + `"]}`
+	externalRequest := func(changed string) string {
+		return `{"changed":["` + filepath.ToSlash(changed) + `"],"external":["` + filepath.ToSlash(ruleFile) + `"]}`
+	}
+	recoveryPath := filepath.Join(root, "WORKSPACE-RULE.TXT")
+	if _, err := os.Stat(recoveryPath); os.IsNotExist(err) {
+		recoveryPath = ruleFile
+	} else if err != nil {
+		t.Fatal(err)
+	}
 
 	var out, errOut bytes.Buffer
 	code := transform.RunWithIO(append([]string{"check-serve"}, args...), &scriptedReader{
 		steps: []scriptedStep{
 			{request: `{}`},
-			{before: func() { writeFixtureFile(t, ruleFile, "error\n") }, request: extReq},
-			{before: func() { writeFixtureFile(t, ruleFile, "ok\n") }, request: extReq},
+			{before: func() { writeFixtureFile(t, ruleFile, "error\n") }, request: externalRequest(ruleFile)},
+			{before: func() { writeFixtureFile(t, ruleFile, "ok\n") }, request: externalRequest(recoveryPath)},
 		},
 	}, &out, &errOut)
 	if code != 0 {

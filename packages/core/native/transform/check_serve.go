@@ -247,7 +247,7 @@ func (s *checkServeState) apply(req checkServeRequest) bool {
 	external := map[string]struct{}{}
 	for _, location := range req.External {
 		if resolved, err := filepath.Abs(location); err == nil {
-			external[filepath.Clean(resolved)] = struct{}{}
+			external[programPathKey(s.session.Program(), resolved)] = struct{}{}
 		}
 	}
 	reused := true
@@ -260,7 +260,7 @@ func (s *checkServeState) apply(req checkServeRequest) bool {
 		resolved = filepath.Clean(resolved)
 		// Contains, unlike Program.SourceFile, dispatches no linked hook.
 		if !s.session.Contains(resolved) {
-			if _, declared := external[resolved]; declared {
+			if _, declared := external[programPathKey(s.session.Program(), resolved)]; declared {
 				continue
 			}
 			s.retire()
@@ -271,14 +271,19 @@ func (s *checkServeState) apply(req checkServeRequest) bool {
 			s.retire()
 			return false
 		}
-		s.answer = nil
+		previous := s.session.Program().TSProgram
 		if s.session.Apply(resolved, string(content)) {
 			s.updates++
+			// An unchanged save keeps the current generation and its answer.
+			if s.session.Program().TSProgram == previous {
+				continue
+			}
 		} else {
 			// UpdateProgram reconstructed the Program: a real load, not a reuse.
 			s.loads++
 			reused = false
 		}
+		s.answer = nil
 	}
 	return reused
 }

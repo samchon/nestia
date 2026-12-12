@@ -27,7 +27,7 @@ import (
 //     alpha), then edit the independent controller while alpha stays broken (1
 //     transformed file, alpha error preserved), then fix the DTO (2 transformed
 //     files, status 0), then edit a script, a global augmentation input and a UMD export
-//     (all 3 files each).
+//     (all 3 files each). Save the unchanged DTO without advancing the Program.
 //  4. Compare failing and recovered states against cold `check` for exact
 //     status, stdout, and stderr equality.
 //
@@ -134,6 +134,7 @@ export class BetaController {
 		{Before: func() { writeFile(t, globalPath, globalV2) }, Request: reqFor(globalPath)},
 		{Before: func() { writeFile(t, inputPath, "export type Input = boolean;\n") }, Request: reqFor(inputPath)},
 		{Before: func() { writeFile(t, umdPath, "export as namespace Api; export const version: string;\n") }, Request: reqFor(umdPath)},
+		{Before: func() { writeFile(t, dtoPath, dtoValid) }, Request: reqFor(dtoPath)},
 	})
 
 	type wantCycle struct {
@@ -151,6 +152,7 @@ export class BetaController {
 		{status: 0, updates: 5, reused: true, transformedFiles: 3},
 		{status: 0, updates: 6, reused: true, transformedFiles: 3},
 		{status: 0, updates: 7, reused: true, transformedFiles: 3},
+		{status: 0, updates: 8, reused: true, transformedFiles: 0},
 	}
 	for index, want := range wants {
 		reply := replies[index]
