@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	shimast "github.com/microsoft/typescript-go/shim/ast"
 	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
 	shimprinter "github.com/microsoft/typescript-go/shim/printer"
 	"github.com/samchon/nestia/packages/core/native/plugin"
@@ -18,11 +19,15 @@ type analysisOptions struct {
 	Plan     plugin.Plan
 	Quiet    bool
 	Profile  bool
+	// Cache enables incremental per-file analysis transforms across resident
+	// check-serve generations when no contributor transform or mutating linked
+	// ProgramPlugin runs. Nil for one-shot check/build.
+	Cache *analysisCache
 }
 
 // analyzeProgram answers an analysis-only run (`check`, `--noEmit`, or a
 // project whose config sets noEmit) over a Program whose TypeScript
-// diagnostics are already clean. It reports what the emitting lane would
+// diagnostics have no errors. It reports what the emitting lane would
 // report before writing anything: the contributor collection diagnostics, the
 // linked program hooks' outcome, and the typia, core and contributor transform
 // diagnostics, with the same exit statuses.
@@ -37,8 +42,9 @@ type analysisOptions struct {
 // one-shot run, as EmitWithPluginTransformers does, or CheckLinkedPlugins for a
 // resident Program. contributed reports whether a contributor transform ran;
 // the @nestia/sdk metadata pass edits the source ASTs it is given in place, so
-// a resident caller must not reuse the Program afterwards.
-func analyzeProgram(prog *driver.Program, options analysisOptions, linkedPlugins func() error) (status int, contributed bool) {
+// a resident caller must not reuse the Program afterwards. transformed reports
+// how many emitted source files ran through the transform chain.
+func analyzeProgram(prog *driver.Program, options analysisOptions, linkedPlugins func() error) (status int, contributed bool, transformed int) {
 	releaseTypiaRegistries := registerTypiaDefaultLibraryClassifier(prog)
 	defer releaseTypiaRegistries()
 	// Emit is false, so the publication writes nothing; it keeps the verbose
@@ -50,29 +56,39 @@ func analyzeProgram(prog *driver.Program, options analysisOptions, linkedPlugins
 	}, stdout, driver.DefaultWriteFile)
 	defer publication.Finish(false)
 
-	transformDiags := []Diagnostic{}
-	transforms, contributors, contributorDiags := buildTransforms(prog, options.Plan, func(diag Diagnostic) {
-		transformDiags = append(transformDiags, diag)
-	})
+	contributorTransforms, contributorDiags := collectContributorEmitTransforms(prog, options.Plan)
 	if len(contributorDiags) > 0 {
 		WriteTypiaTransformDiagnostics(stderr, contributorDiags, options.CWD)
-		return 3, false
+		return 3, false, 0
 	}
 	if err := linkedPlugins(); err != nil {
 		fmt.Fprintf(stderr, "ttsc-nestia build: emit failed: %v\n", err)
-		return 3, false
+		return 3, false, 0
 	}
 	var started time.Time
 	if options.Profile {
 		started = time.Now()
 	}
-	runAnalysisTransforms(prog, transforms)
+	emitFiles := shimcompiler.SourceFilesToEmit(prog.TSProgram)
+	var transformDiags []Diagnostic
+	if options.Cache != nil && len(contributorTransforms) == 0 {
+		transformDiags, transformed = options.Cache.run(prog, options.Plan, emitFiles)
+	} else {
+		addDiagnostic := func(diag Diagnostic) {
+			transformDiags = append(transformDiags, diag)
+		}
+		typiaTransform := nestiaTypiaNodeTransform(prog, readTypiaPluginOptions(options.Plan), addDiagnostic)
+		coreTransform := nestiaCoreNodeTransform(prog, options.Plan, addDiagnostic)
+		transforms := append([]driver.PluginTransform{typiaTransform, coreTransform}, contributorTransforms...)
+		runAnalysisTransforms(emitFiles, transforms)
+		transformed = len(emitFiles)
+	}
 	profileBuildStep(options.Profile, "analysis-transforms", started)
 	if len(transformDiags) > 0 {
 		WriteTypiaTransformDiagnostics(stderr, transformDiags, options.CWD)
-		return 3, contributors != 0
+		return 3, len(contributorTransforms) != 0, transformed
 	}
-	return 0, contributors != 0
+	return 0, len(contributorTransforms) != 0, transformed
 }
 
 // buildTransforms assembles the emit-phase transform chain both lanes run:
@@ -103,8 +119,8 @@ func buildTransforms(prog *driver.Program, plan plugin.Plan, addDiagnostic func(
 // skips outputs outside outDir; a Program that reached this point has no
 // diagnostics, so its common source directory holds every emitted file and none
 // of their outputs leaves outDir.
-func runAnalysisTransforms(prog *driver.Program, transforms []driver.PluginTransform) {
-	for _, file := range shimcompiler.SourceFilesToEmit(prog.TSProgram) {
+func runAnalysisTransforms(files []*shimast.SourceFile, transforms []driver.PluginTransform) {
+	for _, file := range files {
 		ec := shimprinter.NewEmitContext()
 		out := file
 		for _, transform := range transforms {

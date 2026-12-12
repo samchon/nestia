@@ -128,6 +128,8 @@ func run(args []string) int {
 		return runCheckServe(rest)
 	case "transform":
 		return runTransform(rest)
+	case "transform-serve":
+		return runTransformServe(rest)
 	case "version":
 		fmt.Fprintln(stdout, "ttsc-nestia 0.1.0")
 		return 0
@@ -141,6 +143,6 @@ func run(args []string) int {
 
 func runHelp(args []string) int {
 	_ = args
-	fmt.Fprintln(stdout, "usage: ttsc-nestia <build|check|check-serve|transform|version>")
+	fmt.Fprintln(stdout, "usage: ttsc-nestia <build|check|check-serve|transform|transform-serve|version>")
 	return 0
 }
