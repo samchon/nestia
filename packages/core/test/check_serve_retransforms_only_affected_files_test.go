@@ -26,11 +26,12 @@ import (
 //     shared DTO with an LLM-rejected tuple (2 transformed files, status 3 on
 //     alpha), then edit the independent controller while alpha stays broken (1
 //     transformed file, alpha error preserved), then fix the DTO (2 transformed
-//     files, status 0), then edit the ambient global declaration (all 3 files).
+//     files, status 0), then edit a script, a global augmentation input and a UMD export
+//     (all 3 files each).
 //  4. Compare failing and recovered states against cold `check` for exact
 //     status, stdout, and stderr equality.
 //
-// @evidence contracts/testing.md#behavioral-verification The real check-serve dispatcher runs six scripted cycles through RunWithIO over a multi-file TypedRoute project and asserts status, stderr, incrementalDiagnostics, transformedFiles, and cold-check parity.
+// @evidence contracts/testing.md#behavioral-verification The check-serve dispatcher runs scripted cycles through RunWithIO and checks status, diagnostics, incremental work counts and cold-check parity.
 // @evidence contracts/testing.md#independent-expectations The module import graph fixes which files depend on dto.ts (alpha.ts, not beta.ts), the LLM schema rejects tuple types independently of nestia's cache, ambient global files affect every module under TypeScript semantics, and one-shot check is the independent oracle for status and streams.
 // @evidence contracts/testing.md#distinguishing-cases Initial full load, independent leaf edit, dependent DTO failure, untouched-file cached error preservation during an unrelated edit, dependent recovery, and ambient global full-pass fallback each assert a distinct transformedFiles count and outcome.
 // @evidence contracts/testing.md#execution-ownership Go discovers this case in the core test module; check-serve and cold check run in-process through RunWithIO and RunWithOutput over a t.TempDir fixture without building binaries or launching ttsc.
@@ -48,6 +49,8 @@ func TestCheckServeRetransformsOnlyAffectedFiles(t *testing.T) {
 	alphaPath := filepath.Join(src, "alpha.ts")
 	betaPath := filepath.Join(src, "beta.ts")
 	globalPath := filepath.Join(src, "global.d.ts")
+	inputPath := filepath.Join(src, "input.d.ts")
+	umdPath := filepath.Join(src, "umd.d.ts")
 
 	dtoValid := "export interface IPayload {\n  value: string;\n}\n"
 	dtoTuple := "export interface IPayload {\n  pair: [string, number];\n}\n"
@@ -90,6 +93,11 @@ export class BetaController {
 `
 	globalV1 := "declare type AmbientTag = string;\n"
 	globalV2 := "declare type AmbientTag = string | number;\n"
+	writeFile(t, filepath.Join(src, "augment.d.ts"), "import type { Input } from './input.js'; declare global { type InputTag = Input; }\n")
+	inputV1 := "export type Input = string;\n"
+	umdV1 := "export as namespace Api; export const version: number;\n"
+	writeFile(t, inputPath, inputV1)
+	writeFile(t, umdPath, umdV1)
 
 	writeFile(t, dtoPath, dtoValid)
 	writeFile(t, alphaPath, alphaSource)
@@ -107,7 +115,7 @@ export class BetaController {
     "rootDir": "src",
     "outDir": "dist"
   },
-  "files": ["src/dto.ts", "src/alpha.ts", "src/beta.ts", "src/global.d.ts"]
+  "files": ["src/dto.ts", "src/alpha.ts", "src/beta.ts", "src/global.d.ts", "src/augment.d.ts", "src/umd.d.ts"]
 }
 `)
 
@@ -124,6 +132,8 @@ export class BetaController {
 		{Before: func() { writeFile(t, betaPath, betaV3) }, Request: reqFor(betaPath)},
 		{Before: func() { writeFile(t, dtoPath, dtoValid) }, Request: reqFor(dtoPath)},
 		{Before: func() { writeFile(t, globalPath, globalV2) }, Request: reqFor(globalPath)},
+		{Before: func() { writeFile(t, inputPath, "export type Input = boolean;\n") }, Request: reqFor(inputPath)},
+		{Before: func() { writeFile(t, umdPath, "export as namespace Api; export const version: string;\n") }, Request: reqFor(umdPath)},
 	})
 
 	type wantCycle struct {
@@ -139,6 +149,8 @@ export class BetaController {
 		{status: 3, updates: 3, reused: true, transformedFiles: 1},
 		{status: 0, updates: 4, reused: true, transformedFiles: 2},
 		{status: 0, updates: 5, reused: true, transformedFiles: 3},
+		{status: 0, updates: 6, reused: true, transformedFiles: 3},
+		{status: 0, updates: 7, reused: true, transformedFiles: 3},
 	}
 	for index, want := range wants {
 		reply := replies[index]
@@ -150,7 +162,7 @@ export class BetaController {
 			t.Fatalf("reply %d expected incrementalDiagnostics=true", index)
 		}
 		if reply.Telemetry.TransformedFiles != want.transformedFiles {
-			t.Fatalf("reply %d transformedFiles=%d want=%d\nstderr=%s", index, reply.Telemetry.TransformedFiles, want.transformedFiles, reply.Stderr)
+			t.Errorf("reply %d transformedFiles=%d want=%d\nstderr=%s", index, reply.Telemetry.TransformedFiles, want.transformedFiles, reply.Stderr)
 		}
 	}
 	if !strings.Contains(filepath.ToSlash(replies[2].Stderr), "src/alpha.ts") ||
@@ -161,19 +173,20 @@ export class BetaController {
 		t.Fatalf("reply 3 lost cached alpha error after unrelated beta edit:\ngot=%q\nwant=%q", replies[3].Stderr, replies[2].Stderr)
 	}
 
-	// Verify cold-check parity for the failing DTO + betaV3 state and final clean state.
+	assertCold := func(index int) {
+		t.Helper()
+		out, errText, code := runCoreNative(append([]string{"check"}, args...))
+		reply := replies[index]
+		if code != reply.Status || out != reply.Stdout || errText != reply.Stderr {
+			t.Fatalf("reply %d differs from cold check:\nresident=(%d,%q,%q)\ncold=(%d,%q,%q)",
+				index, reply.Status, reply.Stdout, reply.Stderr, code, out, errText)
+		}
+	}
+	assertCold(len(replies) - 1)
+	// Restore the exact inputs from the failing DTO + betaV3 cycle.
 	writeFile(t, dtoPath, dtoTuple)
-	writeFile(t, betaPath, betaV3)
-	out, errText, code := runCoreNative(append([]string{"check"}, args...))
-	if code != replies[3].Status || out != replies[3].Stdout || errText != replies[3].Stderr {
-		t.Fatalf("failing state differs from cold check:\nresident=(%d,%q,%q)\ncold=(%d,%q,%q)",
-			replies[3].Status, replies[3].Stdout, replies[3].Stderr, code, out, errText)
-	}
-	writeFile(t, dtoPath, dtoValid)
-	writeFile(t, globalPath, globalV2)
-	out, errText, code = runCoreNative(append([]string{"check"}, args...))
-	if code != replies[5].Status || out != replies[5].Stdout || errText != replies[5].Stderr {
-		t.Fatalf("recovered state differs from cold check:\nresident=(%d,%q,%q)\ncold=(%d,%q,%q)",
-			replies[5].Status, replies[5].Stdout, replies[5].Stderr, code, out, errText)
-	}
+	writeFile(t, globalPath, globalV1)
+	writeFile(t, inputPath, inputV1)
+	writeFile(t, umdPath, umdV1)
+	assertCold(3)
 }

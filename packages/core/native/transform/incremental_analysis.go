@@ -9,6 +9,7 @@ import (
 	shimtspath "github.com/microsoft/typescript-go/shim/tspath"
 	"github.com/samchon/nestia/packages/core/native/plugin"
 	"github.com/samchon/ttsc/packages/ttsc/driver"
+	"github.com/samchon/ttsc/packages/ttsc/driver/globalinputs"
 	schemametadata "github.com/samchon/typia/packages/typia/native/core/schemas/metadata"
 )
 
@@ -71,23 +72,17 @@ func (g *incrementalFileGraph) selectAffected(
 		if !ok {
 			return nil, nil, nil, true
 		}
-		if extraChanged[key] {
-			if prev.affectsGlobal || fileAffectsGlobalOrAugments(sf) {
-				return nil, nil, nil, true
+		if !extraChanged[key] {
+			if sf == prev.file {
+				continue
 			}
-			changed[key] = true
-			continue
+			if sf.Text() == prev.text {
+				prev.file = sf
+				g.allFiles[key] = prev
+				continue
+			}
 		}
-		if sf == prev.file {
-			continue
-		}
-		text := sf.Text()
-		if text == prev.text {
-			prev.file = sf
-			g.allFiles[key] = prev
-			continue
-		}
-		if prev.affectsGlobal || fileAffectsGlobalOrAugments(sf) {
+		if prev.affectsGlobal || globalinputs.AffectsProgramWideTypes(sf) {
 			return nil, nil, nil, true
 		}
 		changed[key] = true
@@ -131,6 +126,10 @@ func (g *incrementalFileGraph) selectAffected(
 	}
 	for len(queue) > 0 {
 		curr := queue[0]
+		// An unchanged global provider can expose a changed dependency to every file.
+		if g.allFiles[curr].affectsGlobal && globalinputs.Provides(currentFiles[curr]) {
+			return nil, nil, nil, true
+		}
 		queue = queue[1:]
 		for _, dep := range dependents[curr] {
 			if !affected[dep] {
@@ -166,7 +165,7 @@ func (g *incrementalFileGraph) updateSnapshots(
 				file:          sf,
 				text:          sf.Text(),
 				refs:          referencedPathKeys(prog, sf),
-				affectsGlobal: fileAffectsGlobalOrAugments(sf),
+				affectsGlobal: globalinputs.AffectsProgramWideTypes(sf),
 			}
 		}
 		return
@@ -174,10 +173,10 @@ func (g *incrementalFileGraph) updateSnapshots(
 	for key := range changed {
 		sf := currentFiles[key]
 		g.allFiles[key] = programFileSnapshot{
-			file:          sf,
-			text:          sf.Text(),
-			refs:          freshRefs[key],
-			affectsGlobal: fileAffectsGlobalOrAugments(sf),
+			// selectAffected routes every program-wide change to a full pass.
+			file: sf,
+			text: sf.Text(),
+			refs: freshRefs[key],
 		}
 	}
 }
@@ -220,42 +219,6 @@ func newAnalysisCache() *analysisCache {
 		graph: newIncrementalFileGraph(),
 		files: map[string]*fileAnalysisRecord{},
 	}
-}
-
-// fileAffectsGlobalOrAugments reports whether editing file can affect types in
-// files that do not directly or transitively reference it.
-func fileAffectsGlobalOrAugments(file *shimast.SourceFile) bool {
-	if file == nil {
-		return true
-	}
-	if shimcompiler.FileAffectsGlobalScope(file) {
-		return true
-	}
-	return fileHasModuleAugmentation(file)
-}
-
-// fileHasModuleAugmentation reports whether file declares a top-level string-
-// named module declaration (`declare module "..."`), which can merge members
-// into another module's types without that module importing this file.
-func fileHasModuleAugmentation(file *shimast.SourceFile) bool {
-	if file == nil {
-		return false
-	}
-	if len(file.ModuleAugmentations) > 0 {
-		return true
-	}
-	if file.Statements == nil {
-		return false
-	}
-	for _, stmt := range file.Statements.Nodes {
-		if stmt == nil || stmt.Kind != shimast.KindModuleDeclaration {
-			continue
-		}
-		if mod := stmt.AsModuleDeclaration(); mod != nil && mod.Name() != nil && mod.Name().Kind == shimast.KindStringLiteral {
-			return true
-		}
-	}
-	return false
 }
 
 // programPathKey maps a native or compiler file path to the Program's canonical
