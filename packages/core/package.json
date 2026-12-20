@@ -18,7 +18,6 @@
     "build": "rimraf lib && ttsc",
     "dev": "ttsc --watch",
     "test:go": "ttsx --no-plugins --tsconfig ../../config/tsconfig.json ../../config/testing/CompilerEnvironment.ts --package=core",
-    "test:go:7.1": "pnpm test:go --typescript-7-1",
     "test:go:race": "pnpm test:go --race",
     "test:unit": "ttsx --no-plugins --tsconfig test/unit/tsconfig.json test/unit/index.ts",
     "evidence": "evidence"
@@ -68,7 +67,7 @@
     "@nestjs/core": ">=11.0.0",
     "reflect-metadata": ">=0.1.12",
     "rxjs": ">=7.1.0",
-    "ttsc": ">=0.40.0",
+    "ttsc": ">=0.41.0",
     "typia": "catalog:samchon"
   },
   "peerDependenciesMeta": {

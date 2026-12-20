@@ -38,7 +38,6 @@ export function resolveTestEnvironment(
 
 if (require.main === module || process.argv[1] === __filename) {
   const root = path.resolve(__dirname, "../..");
-  const target71 = process.argv.includes("--typescript-7-1");
   const race = process.argv.includes("--race");
   const selected = process.argv
     .find((arg) => arg.startsWith("--package="))
@@ -48,18 +47,6 @@ if (require.main === module || process.argv[1] === __filename) {
   let status = 0;
   for (const owner of selected ? [selected] : ["core", "sdk"]) {
     const environment = resolveTestEnvironment(root, process.env);
-    if (target71) {
-      environment.GOWORK = path.join(
-        root,
-        "packages",
-        owner,
-        "test",
-        "go.7.1.work",
-      );
-      environment.GOFLAGS = [environment.GOFLAGS, "-tags=ttsc_typescript_7_1"]
-        .filter(Boolean)
-        .join(" ");
-    }
     // Private per-file transformer access requires one same-package test.
     // Keep the ordinary external units and this exception in canonical runs.
     const modules = race
@@ -79,7 +66,7 @@ if (require.main === module || process.argv[1] === __filename) {
         module === "native" ? "./transform" : "./...",
       ];
       console.log(
-        `Go ${target71 ? "7.1" : "7.0"} ${owner}/${module}: go ${args.join(" ")}`,
+        `Go ${owner}/${module}: go ${args.join(" ")}`,
       );
       const result = cp.spawnSync("go", args, {
         cwd: path.join(root, "packages", owner, module),
