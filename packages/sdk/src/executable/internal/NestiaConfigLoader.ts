@@ -5,6 +5,7 @@ import { pathToFileURL } from "url";
 
 import { INestiaConfig } from "../../INestiaConfig";
 import { EmittedJavaScriptPatcher } from "../../utils/EmittedJavaScriptPatcher";
+import { SourceRoot } from "../../utils/SourceRoot";
 import { TemporaryDirectory } from "../../utils/TemporaryDirectory";
 import { TsConfigReader } from "../../utils/TsConfigReader";
 import { TtscExecutor } from "../../utils/TtscExecutor";
@@ -130,6 +131,10 @@ export namespace NestiaConfigLoader {
       throw new Error(`unable to find "${project}" file.`);
 
     const projectRoot: string = path.dirname(path.resolve(projectFile));
+    const sourceRoot: string = SourceRoot.resolve(
+      projectRoot,
+      props.compilerOptions.rootDir,
+    );
     const wrapperRoot: string = TemporaryDirectory.create(
       materializedRoot(projectRoot),
       "tsconfig-",
@@ -153,7 +158,7 @@ export namespace NestiaConfigLoader {
         declarationMap: false,
         outDir: outputRoot,
         plugins: materializePlugins(props.compilerOptions.plugins),
-        rootDir: projectRoot,
+        rootDir: sourceRoot,
       },
       include: [configFile],
       exclude: [path.join(projectRoot, "src", "test", "**", "*")],
@@ -190,7 +195,7 @@ export namespace NestiaConfigLoader {
     }
     await EmittedJavaScriptPatcher.importMetaUrl(outputRoot);
 
-    const configKey: string = emittedJavaScriptKey(projectRoot, configFile);
+    const configKey: string = emittedJavaScriptKey(sourceRoot, configFile);
     const next: string = path.join(outputRoot, configKey);
     if (fs.existsSync(next) === false)
       throw new Error(
@@ -202,8 +207,8 @@ export namespace NestiaConfigLoader {
   const materializedRoot = (projectRoot: string): string =>
     path.join(projectRoot, "node_modules", ".nestia", "config-loader");
 
-  const emittedJavaScriptKey = (projectRoot: string, file: string): string => {
-    const relative: string = path.relative(projectRoot, file);
+  const emittedJavaScriptKey = (sourceRoot: string, file: string): string => {
+    const relative: string = path.relative(sourceRoot, file);
     const extension: string = path.extname(relative).toLowerCase();
     const emitted: string =
       extension === ".mts" ? ".mjs" : extension === ".cts" ? ".cjs" : ".js";
