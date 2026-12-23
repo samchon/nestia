@@ -16,6 +16,7 @@ import { MapUtil } from "../utils/MapUtil";
 import { PathUtil } from "../utils/PathUtil";
 import { SdkInputFilter } from "../utils/SdkInputFilter";
 import { SourceFinder } from "../utils/SourceFinder";
+import { SourceRoot } from "../utils/SourceRoot";
 import { TemporaryDirectory } from "../utils/TemporaryDirectory";
 import { TsConfigReader } from "../utils/TsConfigReader";
 import { TtscExecutor } from "../utils/TtscExecutor";
@@ -165,7 +166,7 @@ export namespace ConfigAnalyzer {
 const memory = new WeakMap<INestiaConfig, Promise<INestiaSdkInput>>();
 class RuntimeCompiler {
   private constructor(
-    private readonly cwd: string,
+    private readonly sourceRoot: string,
     private readonly outDir: string,
   ) {}
 
@@ -178,6 +179,8 @@ class RuntimeCompiler {
       "runtime",
     );
     const outDir: string = TemporaryDirectory.create(runtimeRoot, "run-");
+    const options: IProjectOptions = await readProjectOptions(cwd);
+    const sourceRoot: string = SourceRoot.resolve(cwd, options.rootDir);
     // Compiler materializations belong below node_modules with their emitted
     // output. A project file in cwd is itself a watched JSON input and would
     // schedule another generation when this compilation creates/removes it.
@@ -195,8 +198,8 @@ class RuntimeCompiler {
             noUnusedLocals: false,
             noUnusedParameters: false,
             outDir,
-            plugins: await runtimePlugins(cwd),
-            rootDir: cwd,
+            plugins: runtimePlugins(options.plugins),
+            rootDir: sourceRoot,
           },
           include: sources.map((file) => path.resolve(cwd, file)),
         },
@@ -221,11 +224,11 @@ class RuntimeCompiler {
       await fs.promises.rm(project, { force: true });
     }
     await EmittedJavaScriptPatcher.importMetaUrl(outDir);
-    return new RuntimeCompiler(cwd, outDir);
+    return new RuntimeCompiler(sourceRoot, outDir);
   }
 
   public output(source: string): string {
-    const relative: string = path.relative(this.cwd, source);
+    const relative: string = path.relative(this.sourceRoot, source);
     const emitted: string = path.join(
       this.outDir,
       replaceExtension(relative, ".js"),
@@ -236,13 +239,17 @@ class RuntimeCompiler {
 
 type RuntimePlugin = Record<string, unknown> & { transform?: unknown };
 
+interface IProjectOptions {
+  plugins: RuntimePlugin[];
+  rootDir: unknown;
+}
+
 const sdkTransformEnv = (): NodeJS.ProcessEnv =>
   process.env.NESTIA_SDK_TRANSFORM === undefined
     ? { NESTIA_SDK_TRANSFORM: "1" }
     : {};
 
-const runtimePlugins = async (cwd: string): Promise<RuntimePlugin[]> => {
-  const plugins: RuntimePlugin[] = await readProjectPlugins(cwd);
+const runtimePlugins = (plugins: RuntimePlugin[]): RuntimePlugin[] => {
   const typia: RuntimePlugin | undefined = plugins.find((p) =>
     isTransform(p, "typia"),
   );
@@ -262,20 +269,23 @@ const runtimePlugins = async (cwd: string): Promise<RuntimePlugin[]> => {
   ];
 };
 
-const readProjectPlugins = async (cwd: string): Promise<RuntimePlugin[]> => {
+const readProjectOptions = async (cwd: string): Promise<IProjectOptions> => {
   const project: string = normalizeProjectPath(process.env.NESTIA_PROJECT);
   const file: string = path.isAbsolute(project)
     ? project
     : path.join(cwd, project);
   const config = await TsConfigReader.read(file);
   const options = config.compilerOptions as
-    | { plugins?: RuntimePlugin[] }
+    | { plugins?: RuntimePlugin[]; rootDir?: unknown }
     | undefined;
-  return Array.isArray(options?.plugins)
-    ? options.plugins
-        .filter((p) => typeof p === "object" && p !== null)
-        .map((p) => ({ ...(p as unknown as RuntimePlugin) }))
-    : [];
+  return {
+    plugins: Array.isArray(options?.plugins)
+      ? options.plugins
+          .filter((p) => typeof p === "object" && p !== null)
+          .map((p) => ({ ...(p as unknown as RuntimePlugin) }))
+      : [],
+    rootDir: options?.rootDir,
+  };
 };
 
 const normalizeRuntimePlugin = (plugin: RuntimePlugin): RuntimePlugin => {
